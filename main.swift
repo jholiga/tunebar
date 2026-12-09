@@ -156,7 +156,31 @@ final class Model: ObservableObject {
 
     var nothingLoaded: Bool { now.v.isEmpty }
 
-    func play(_ i: Item) { player.load(URLRequest(url: i.url)) }
+    // Start-up diagnostics: the time from play() to each player state is written with NSLog.
+    // Read it with: log show --last 10m --predicate 'process == "TuneBar"' | grep start
+    var startAt: Date?, startTarget = "", lastStartState = -9
+
+    // Click feedback: `loading` is the clicked item, and `busy` is true until a new video plays.
+    @Published var loading: Item?
+    @Published var busy = false
+    var busyFrom = "", busySince = Date()
+
+    func markBusy() {
+        busy = true; busyFrom = now.v; busySince = Date()
+        // A fast poll until playback starts. The 1-second poll alone adds up to 1 second of delay.
+        Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] t in
+            guard let self, busy else { return t.invalidate() }
+            if Date().timeIntervalSince(busySince) > 30 { busy = false; loading = nil; return t.invalidate() }
+            poll()
+        }
+    }
+
+    func play(_ i: Item) {
+        startAt = Date(); startTarget = i.v; lastStartState = -9
+        loading = i
+        markBusy()
+        player.load(URLRequest(url: i.url))
+    }
 
     // The pool is in YouTube recommendation order, newest first. A random item of the top 10 keeps the start varied.
     func start() {
@@ -164,6 +188,7 @@ final class Model: ObservableObject {
         if let i = pool.filter({ $0.good && $0.v != now.v }).prefix(5).randomElement() { return play(i) }
         // The pool is empty: the home feed is loaded in the hidden player, and poll() plays from it.
         pendingStart = true
+        markBusy()
         player.load(URLRequest(url: URL(string: "https://www.youtube.com")!))
     }
 
@@ -172,9 +197,14 @@ final class Model: ObservableObject {
         player.evaluateJavaScript("(p => p.getPlayerState() === 1 ? p.pauseVideo() : p.playVideo())(document.getElementById('movie_player'))")
     }
 
+    func restart() {
+        player.evaluateJavaScript("(p => { p?.seekTo?.(0, true); p?.playVideo?.() })(document.getElementById('movie_player'))")
+    }
+
     func next() {
         if nothingLoaded && queue.isEmpty { return start() }
         if let i = queue.first { queue.removeFirst(); return play(i) }
+        markBusy()
         player.evaluateJavaScript("document.getElementById('movie_player')?.nextVideo()")
     }
 
@@ -207,6 +237,12 @@ final class Model: ObservableObject {
             onTitle(st.title)
             // Autoplay does not occur in a hidden page. A loaded video in state -1 (unstarted) or 5 (cued) is started here.
             // This is for play(), Next, and the next video of a mix. State 2 (paused by the user) is not changed.
+            if let a = startAt, st.v == startTarget, st.state != lastStartState {
+                lastStartState = st.state
+                NSLog("TuneBar start: state %d after %.2fs", st.state, Date().timeIntervalSince(a))
+                if st.state == 1 { startAt = nil }
+            }
+            if busy && st.state == 1 && (loading.map { st.v == $0.v } ?? (st.v != busyFrom)) { busy = false; loading = nil }
             if !st.v.isEmpty && (st.state == -1 || st.state == 5) { player.evaluateJavaScript("document.getElementById('movie_player')?.playVideo()") }
             if !st.v.isEmpty && (st.vol != Int(volume) || st.muted) { applyVolume() }
             // ponytail: the queue is checked once a second, so the last second of a video can be cut.
@@ -298,12 +334,23 @@ struct OverlayButton: View {
     }
 }
 
+// A dark layer with a spinner, on a thumbnail that is loading.
+struct Spinner: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.5))
+            ProgressView().controlSize(.small)
+        }
+    }
+}
+
 struct Row<Buttons: View>: View {
     let item: Item
+    var loading = false
     @ViewBuilder let buttons: Buttons
     var body: some View {
         HStack(spacing: 8) {
-            Thumb(url: item.thumb).frame(width: 56)
+            Thumb(url: item.thumb).overlay { if loading { Spinner() } }.frame(width: 56)
             Text(item.title).font(.caption).lineLimit(2)
             Spacer(minLength: 4)
             buttons
@@ -319,12 +366,20 @@ struct Panel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                if !m.nothingLoaded {
-                    Thumb(url: URL(string: "https://i.ytimg.com/vi/\(m.now.v)/mqdefault.jpg")!).frame(width: 96)
+                let v = m.loading?.v ?? m.now.v
+                if !v.isEmpty {
+                    Thumb(url: URL(string: "https://i.ytimg.com/vi/\(v)/mqdefault.jpg")!).frame(width: 96)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(m.nothingLoaded ? "Nothing playing" : m.now.title).font(.headline).lineLimit(2)
-                    Text(m.now.author).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(m.loading?.title ?? (m.nothingLoaded ? "Nothing playing" : m.now.title)).font(.headline).lineLimit(2)
+                    if m.busy {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text("Loading…").font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(m.now.author).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 0)
                 if let i = m.nowItem {
@@ -334,7 +389,13 @@ struct Panel: View {
             }
 
             HStack(spacing: 14) {
-                Button(action: m.playPause) { Image(systemName: m.now.state == 1 ? "pause.fill" : "play.fill").font(.title2) }
+                Button(action: m.restart) { Image(systemName: "backward.end.fill").font(.title2) }
+                    .help("Restart")
+                    .disabled(m.nothingLoaded)
+                Button(action: m.playPause) {
+                    if m.busy { ProgressView().controlSize(.small).frame(width: 22, height: 22) }
+                    else { Image(systemName: m.now.state == 1 ? "pause.fill" : "play.fill").font(.title2) }
+                }
                     .help(m.now.state == 1 ? "Pause" : "Play")
                     .keyboardShortcut(.defaultAction)
                 Button(action: m.next) { Image(systemName: "forward.fill").font(.title2) }
@@ -353,49 +414,52 @@ struct Panel: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            HStack {
-                Text("Picks for you").font(.subheadline.bold())
-                Spacer()
-                Button(action: m.refresh) { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.plain)
-                    .help("Refresh picks")
-            }
-
-            if m.picks.isEmpty {
-                Text("Press Play. Your picks appear here.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                LazyHStack(alignment: .top, spacing: 10) {
-                    ForEach(m.picks) { i in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Thumb(url: i.thumb)
-                                .overlay(alignment: .topLeading) {
-                                    OverlayButton(icon: m.isSaved(i.v) ? "bookmark.fill" : "bookmark", help: m.isSaved(i.v) ? "Remove from Saved" : "Save") { m.toggleSave(i) }
-                                }
-                                .overlay(alignment: .topTrailing) {
-                                    let queued = m.queue.contains { $0.v == i.v }
-                                    OverlayButton(icon: queued ? "checkmark" : "plus", help: "Add to queue") { m.enqueue(i) }
-                                        .disabled(queued)
-                                }
-                            Text(i.title).font(.caption).lineLimit(2)
-                            Text(i.list.hasPrefix("RD") ? "Mix" : i.dur).font(.caption2).foregroundStyle(.secondary)
-                        }
-                        .frame(width: 150)
-                        .contentShape(Rectangle())
-                        .onTapGesture { m.play(i) }
-                    }
-                }
-                .padding(.bottom, 8)
-            }
-
             Picker("", selection: $tab) {
                 Text("Up next (\(m.queue.count))").tag(0)
                 Text("Saved (\(m.saved.count))").tag(1)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+
+            if tab == 0 {
+                HStack {
+                    Text("Picks for you").font(.subheadline.bold())
+                    Spacer()
+                    Button(action: m.refresh) { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.plain)
+                        .help("Refresh picks")
+                }
+
+                if m.picks.isEmpty {
+                    Text("Press Play. Your picks appear here.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                ScrollView(.horizontal, showsIndicators: true) {
+                    LazyHStack(alignment: .top, spacing: 10) {
+                        ForEach(m.picks) { i in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Thumb(url: i.thumb)
+                                    .overlay { if m.loading?.v == i.v { Spinner() } }
+                                    .overlay(alignment: .topLeading) {
+                                        OverlayButton(icon: m.isSaved(i.v) ? "bookmark.fill" : "bookmark", help: m.isSaved(i.v) ? "Remove from Saved" : "Save") { m.toggleSave(i) }
+                                    }
+                                    .overlay(alignment: .topTrailing) {
+                                        let queued = m.queue.contains { $0.v == i.v }
+                                        OverlayButton(icon: queued ? "checkmark" : "plus", help: "Add to queue") { m.enqueue(i) }
+                                            .disabled(queued)
+                                    }
+                                Text(i.title).font(.caption).lineLimit(2)
+                                Text(i.list.hasPrefix("RD") ? "Mix" : i.dur).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            .frame(width: 150)
+                            .contentShape(Rectangle())
+                            .onTapGesture { m.play(i) }
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+            }
 
             if tab == 0 {
                 if m.queue.isEmpty {
@@ -405,7 +469,7 @@ struct Panel: View {
                     Button("Clear") { m.queue.removeAll() }.buttonStyle(.link).font(.caption)
                 }
                 ForEach(Array(m.queue.enumerated()), id: \.element.id) { n, i in
-                    Row(item: i) {
+                    Row(item: i, loading: m.loading?.v == i.v) {
                         Button { m.queue.remove(at: n); m.play(i) } label: { Image(systemName: "play.fill") }.help("Play now")
                         Button { m.queue.move(fromOffsets: [n], toOffset: 0) } label: { Image(systemName: "arrow.up.to.line") }
                             .help("Move to top").disabled(n == 0)
@@ -420,7 +484,7 @@ struct Panel: View {
                 ScrollView {
                     VStack(spacing: 6) {
                         ForEach(m.saved) { i in
-                            Row(item: i) {
+                            Row(item: i, loading: m.loading?.v == i.v) {
                                 Button { m.play(i) } label: { Image(systemName: "play.fill") }.help("Play now")
                                 Button { m.enqueue(i) } label: { Image(systemName: "plus") }.help("Add to queue")
                                     .disabled(m.queue.contains { $0.v == i.v })
@@ -455,6 +519,22 @@ final class App: NSObject, NSApplicationDelegate {
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         popover.behavior = .transient
+
+        // A vertical wheel event over a horizontal-only scroll view (the picks row) scrolls it sideways.
+        NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
+            guard abs(e.scrollingDeltaY) > abs(e.scrollingDeltaX), let content = e.window?.contentView,
+                  var v = content.hitTest(content.convert(e.locationInWindow, from: nil)) else { return e }
+            while !(v is NSScrollView) { guard let s = v.superview else { return e }; v = s }
+            let sv = v as! NSScrollView
+            guard let doc = sv.documentView, doc.frame.width > sv.contentView.bounds.width,
+                  doc.frame.height <= sv.contentView.bounds.height + 1 else { return e }
+            let clip = sv.contentView
+            let maxX = doc.frame.width - clip.bounds.width
+            let step = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 10
+            clip.scroll(to: NSPoint(x: min(max(clip.bounds.origin.x - step, 0), maxX), y: clip.bounds.origin.y))
+            sv.reflectScrolledClipView(clip)
+            return nil
+        }
 
         let b = item.button!
         b.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "TuneBar")
