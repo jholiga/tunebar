@@ -1,4 +1,4 @@
-// TuneBar: a menu bar player for YouTube.
+// DoomerFM: a menu bar player for YouTube work music.
 // - A hidden WKWebView plays youtube.com.
 // - Picks are scraped from the YouTube home feed, the liked videos, and the related list of the current video.
 // - The picks are kept in a pool in UserDefaults, in YouTube recommendation order, newest first.
@@ -157,7 +157,7 @@ final class Model: ObservableObject {
     var nothingLoaded: Bool { now.v.isEmpty }
 
     // Start-up diagnostics: the time from play() to each player state is written with NSLog.
-    // Read it with: log show --last 10m --predicate 'process == "TuneBar"' | grep start
+    // Read it with: log show --last 10m --predicate 'process == "DoomerFM"' | grep start
     var startAt: Date?, startTarget = "", lastStartState = -9
 
     // Click feedback: `loading` is the clicked item, and `busy` is true until a new video plays.
@@ -239,7 +239,7 @@ final class Model: ObservableObject {
             // This is for play(), Next, and the next video of a mix. State 2 (paused by the user) is not changed.
             if let a = startAt, st.v == startTarget, st.state != lastStartState {
                 lastStartState = st.state
-                NSLog("TuneBar start: state %d after %.2fs", st.state, Date().timeIntervalSince(a))
+                NSLog("DoomerFM start: state %d after %.2fs", st.state, Date().timeIntervalSince(a))
                 if st.state == 1 { startAt = nil }
             }
             if busy && st.state == 1 && (loading.map { st.v == $0.v } ?? (st.v != busyFrom)) { busy = false; loading = nil }
@@ -537,7 +537,8 @@ final class App: NSObject, NSApplicationDelegate {
         }
 
         let b = item.button!
-        b.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "TuneBar")
+        // ponytail: an SF Symbol, because a detailed picture cannot be read at 18 pt.
+        b.image = NSImage(systemSymbolName: "headphones", accessibilityDescription: "DoomerFM")
         b.imagePosition = .imageLeading
         b.target = self
         b.action = #selector(click)
